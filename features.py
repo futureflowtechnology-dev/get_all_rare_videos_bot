@@ -1,20 +1,22 @@
 """All bot logic: database, multi-message welcome delivery, admin panel."""
+import asyncio
 import html
 import json
 import logging
 import os
 import re
+import time
 from typing import Optional
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import asyncpg
 from dotenv import load_dotenv
 from aiogram import Bot, F, Router
-from aiogram.exceptions import TelegramAPIError
+from aiogram.exceptions import TelegramAPIError, TelegramForbiddenError, TelegramRetryAfter
 from aiogram.filters import Command, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import (CallbackQuery, InlineKeyboardButton,
+from aiogram.types import (CallbackQuery, ChatMemberUpdated, InlineKeyboardButton,
                            InlineKeyboardMarkup, Message)
 
 logger = logging.getLogger(__name__)
@@ -35,7 +37,7 @@ except ValueError:
 DEFAULT_TEXT = "👋 Welcome, {name}!"
 MAX_CAPTION = 1024      # Telegram limit for media captions
 MAX_TEXT = 4096         # Telegram limit for plain text messages
-MAX_ROWS, MAX_PER_ROW, MAX_BTNS = 50, 4, 100   # Telegram allows 100 buttons per message
+MAX_ROWS, MAX_PER_ROW, MAX_BTNS = 50, 4, 99    # Telegram allows 100; 1 stays free for Unsubscribe
 MAX_LIST = 90           # messages shown in the list (Telegram: 100 buttons per keyboard)
 
 # media_type -> (Bot method, argument name)
@@ -49,6 +51,8 @@ SENDERS = {
 }
 MEDIA_ICONS = {"photo": "🖼 Photo", "video": "🎬 Video", "animation": "🎞 GIF",
                "document": "📄 File", "audio": "🎵 Audio", "voice": "🎙 Voice", None: "💬 Text only"}
+
+AUD_LABEL = {"sub": "👥 Subscribed users", "unsub": "🔕 Unsubscribed users", "both": "👥🔕 Both"}
 
 router = Router()
 admin_router = Router()
@@ -107,6 +111,27 @@ async def init_db():
                 first_seen TIMESTAMPTZ DEFAULT now(),
                 last_seen  TIMESTAMPTZ DEFAULT now()
             )""")
+        # ---- subscription / delivery tracking (safe to run on an existing database) ----
+        await c.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS subscribed BOOLEAN NOT NULL DEFAULT TRUE")
+        await c.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS unsubscribed_at TIMESTAMPTZ")
+        await c.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS blocked BOOLEAN NOT NULL DEFAULT FALSE")
+        await c.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS blocked_at TIMESTAMPTZ")
+        await c.execute("""
+            CREATE TABLE IF NOT EXISTS broadcasts (
+                id          SERIAL PRIMARY KEY,
+                message_id  INT,
+                audience    TEXT NOT NULL,
+                total       INT NOT NULL DEFAULT 0,
+                sent        INT NOT NULL DEFAULT 0,
+                failed      INT NOT NULL DEFAULT 0,
+                blocked     INT NOT NULL DEFAULT 0,
+                status      TEXT NOT NULL DEFAULT 'running',
+                created_at  TIMESTAMPTZ DEFAULT now(),
+                finished_at TIMESTAMPTZ
+            )""")
+        # a restart kills any running broadcast - don't leave it shown as "running" forever
+        await c.execute("""UPDATE broadcasts SET status = 'interrupted', finished_at = now()
+                           WHERE status = 'running'""")
         # ---- one-time migration from the old single-message table ----
         if await c.fetchval("SELECT to_regclass('public.welcome')") is not None \
                 and await c.fetchval("SELECT count(*) FROM messages") == 0:
@@ -141,13 +166,13 @@ async def get_default():
     return await pool.fetchrow("SELECT * FROM messages WHERE is_default")
 
 
-async def create_message(media_type, file_id, caption, buttons_json) -> int:
+async def create_message(media_type, file_id, caption, buttons_json, allow_default=True) -> int:
     """Insert a message. It becomes the default automatically if no default exists yet."""
     pool = await get_pool()
     return await pool.fetchval("""
         INSERT INTO messages (media_type, file_id, caption, buttons, is_default)
-        VALUES ($1, $2, $3, $4, NOT EXISTS (SELECT 1 FROM messages WHERE is_default))
-        RETURNING id""", media_type, file_id, caption, buttons_json)
+        VALUES ($1, $2, $3, $4, $5::boolean AND NOT EXISTS (SELECT 1 FROM messages WHERE is_default))
+        RETURNING id""", media_type, file_id, caption, buttons_json, allow_default)
 
 
 async def update_message(mid: int, media_type, file_id, caption, buttons_json):
@@ -179,8 +204,69 @@ async def upsert_user(user):
     await pool.execute("""
         INSERT INTO users (user_id, username, first_name, starts) VALUES ($1, $2, $3, 1)
         ON CONFLICT (user_id) DO UPDATE
-        SET username = $2, first_name = $3, starts = users.starts + 1, last_seen = now()""",
+        SET username = $2, first_name = $3, starts = users.starts + 1, last_seen = now(),
+            blocked = FALSE, blocked_at = NULL""",
                        user.id, user.username, user.first_name)
+
+
+async def set_subscribed(user, value: bool):
+    """Move a user between the 'subscribed' and 'unsubscribed' clusters."""
+    pool = await get_pool()
+    await pool.execute("""
+        INSERT INTO users (user_id, username, first_name, starts, subscribed, unsubscribed_at)
+        VALUES ($1, $2, $3, 0, $4::boolean, CASE WHEN $4::boolean THEN NULL ELSE now() END)
+        ON CONFLICT (user_id) DO UPDATE
+        SET subscribed = $4::boolean,
+            unsubscribed_at = CASE WHEN $4::boolean THEN NULL ELSE now() END,
+            blocked = FALSE, blocked_at = NULL""",
+                       user.id, user.username, user.first_name, value)
+
+
+async def set_blocked(user_id: int, value: bool):
+    pool = await get_pool()
+    await pool.execute("""
+        UPDATE users SET blocked = $2::boolean,
+                         blocked_at = CASE WHEN $2::boolean THEN now() ELSE NULL END
+        WHERE user_id = $1""", user_id, value)
+
+
+async def audience_counts():
+    """Counts per cluster. Users who blocked the bot are never counted as reachable."""
+    pool = await get_pool()
+    return await pool.fetchrow("""
+        SELECT count(*)                                              AS total,
+               count(*) FILTER (WHERE subscribed AND NOT blocked)     AS sub,
+               count(*) FILTER (WHERE NOT subscribed AND NOT blocked) AS unsub,
+               count(*) FILTER (WHERE NOT blocked)                    AS "both",
+               count(*) FILTER (WHERE blocked)                        AS blocked
+        FROM users""")
+
+
+async def get_recipients(audience: str):
+    cond = {"sub": "subscribed", "unsub": "NOT subscribed", "both": "TRUE"}[audience]
+    pool = await get_pool()
+    return await pool.fetch(
+        f"SELECT user_id, first_name, subscribed FROM users WHERE NOT blocked AND {cond} "
+        "ORDER BY user_id")
+
+
+async def create_broadcast(message_id: int, audience: str, total: int) -> int:
+    pool = await get_pool()
+    return await pool.fetchval(
+        "INSERT INTO broadcasts (message_id, audience, total) VALUES ($1, $2, $3) RETURNING id",
+        message_id, audience, total)
+
+
+async def update_broadcast(bid: int, sent: int, failed: int, blocked: int,
+                           status: Optional[str] = None):
+    pool = await get_pool()
+    if status:
+        await pool.execute("""UPDATE broadcasts SET sent=$2, failed=$3, blocked=$4,
+                              status=$5, finished_at=now() WHERE id=$1""",
+                           bid, sent, failed, blocked, status)
+    else:
+        await pool.execute("UPDATE broadcasts SET sent=$2, failed=$3, blocked=$4 WHERE id=$1",
+                           bid, sent, failed, blocked)
 
 
 # ==================== BUTTON PARSING ====================
@@ -230,8 +316,18 @@ def parse_buttons(text: str) -> tuple[list[list[dict]], list[str]]:
     return rows, errors
 
 
-def rows_markup(rows: list[list[dict]]) -> Optional[InlineKeyboardMarkup]:
+def sub_button(unsubscribe: bool) -> InlineKeyboardButton:
+    if unsubscribe:
+        return InlineKeyboardButton(text="🔕 Unsubscribe", callback_data="unsub")
+    return InlineKeyboardButton(text="🔔 Subscribe again", callback_data="resub")
+
+
+def rows_markup(rows: list[list[dict]], footer: Optional[str] = None) -> Optional[InlineKeyboardMarkup]:
+    """URL buttons from the saved rows, plus an optional last row:
+    footer='unsub' -> Unsubscribe button, footer='resub' -> Subscribe-again button."""
     kb_rows = [[InlineKeyboardButton(text=b["text"], url=b["url"]) for b in r] for r in rows if r]
+    if footer:
+        kb_rows.append([sub_button(footer == "unsub")])
     return InlineKeyboardMarkup(inline_keyboard=kb_rows) if kb_rows else None
 
 
@@ -261,9 +357,9 @@ def plain(caption: Optional[str]) -> str:
 
 
 async def send_content(bot: Bot, chat_id: int, first_name: str, *, media_type, file_id,
-                       caption, rows):
+                       caption, rows, footer: Optional[str] = None):
     """Send one message exactly as users see it. Raises TelegramAPIError on failure."""
-    kb_ = rows_markup(rows)
+    kb_ = rows_markup(rows, footer)
     text = fill(caption, first_name)
     if media_type in SENDERS and file_id:
         method, arg = SENDERS[media_type]
@@ -273,10 +369,10 @@ async def send_content(bot: Bot, chat_id: int, first_name: str, *, media_type, f
         await bot.send_message(chat_id, text or fill(DEFAULT_TEXT, first_name), reply_markup=kb_)
 
 
-async def deliver_row(bot: Bot, chat_id: int, first_name: str, row):
+async def deliver_row(bot: Bot, chat_id: int, first_name: str, row, footer: Optional[str] = None):
     await send_content(bot, chat_id, first_name, media_type=row["media_type"],
                        file_id=row["file_id"], caption=row["caption"],
-                       rows=load_rows(row["buttons"]))
+                       rows=load_rows(row["buttons"]), footer=footer)
 
 
 async def deliver_default(bot: Bot, chat_id: int, first_name: str):
@@ -288,7 +384,7 @@ async def deliver_default(bot: Bot, chat_id: int, first_name: str):
     await deliver_row(bot, chat_id, first_name, row)
 
 
-@router.message(CommandStart())
+@router.message(CommandStart(), F.chat.type == "private")
 async def cmd_start(message: Message, bot: Bot, state: FSMContext):
     await state.clear()
     if message.from_user:
@@ -301,6 +397,43 @@ async def cmd_start(message: Message, bot: Bot, state: FSMContext):
                               message.from_user.first_name if message.from_user else "")
     except TelegramAPIError as e:
         logger.warning("deliver failed for %s: %s", message.chat.id, e)
+
+
+@router.callback_query(F.data.in_({"unsub", "resub"}))
+async def cb_subscription(cb: CallbackQuery):
+    """Unsubscribe / Subscribe-again button under broadcast messages."""
+    unsubscribe = cb.data == "unsub"
+    try:
+        await set_subscribed(cb.from_user, not unsubscribe)
+    except Exception:
+        logger.exception("could not update subscription")
+        await cb.answer("Something went wrong, please try again.", show_alert=True)
+        return
+    if isinstance(cb.message, Message) and cb.message.reply_markup:
+        rows = [[b for b in r if b.callback_data not in ("unsub", "resub")]
+                for r in cb.message.reply_markup.inline_keyboard]
+        rows = [r for r in rows if r] + [[sub_button(not unsubscribe)]]
+        try:
+            await cb.message.edit_reply_markup(reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+        except TelegramAPIError:
+            pass
+    await cb.answer("🔕 You're unsubscribed. You won't receive more broadcasts." if unsubscribe
+                    else "🔔 Welcome back! You're subscribed again.", show_alert=True)
+
+
+@router.my_chat_member()
+async def on_my_chat_member(event: ChatMemberUpdated, bot: Bot):
+    """Track users who block / unblock the bot."""
+    if event.chat.type != "private":
+        return
+    status = str(getattr(event.new_chat_member.status, "value", event.new_chat_member.status))
+    try:
+        if status == "kicked":
+            await set_blocked(event.chat.id, True)
+        elif status == "member":
+            await set_blocked(event.chat.id, False)
+    except Exception:
+        logger.exception("could not update blocked flag")
 
 
 # ==================== ADMIN PANEL ====================
@@ -352,6 +485,7 @@ async def home_view() -> tuple[str, InlineKeyboardMarkup]:
             "Whoever presses /start receives the <b>default</b> message.")
     markup = kb([
         [("✏️ Set / Change Message", "adm:list")],
+        [("📣 Broadcast Message", "adm:bc")],
         [("👁 Preview Default", "adm:prevdef"), ("📊 Stats", "adm:stats")],
     ])
     return text, markup
@@ -500,8 +634,9 @@ async def adm_delete_yes(cb: CallbackQuery):
 # The draft lives in FSM data under "draft":
 # {"id": int|None, "media_type", "file_id", "caption", "rows": [[{"text","url"}]], "pending": {...}|None}
 
-def new_draft() -> dict:
-    return {"id": None, "media_type": None, "file_id": None, "caption": "", "rows": [], "pending": None}
+def new_draft(mode: Optional[str] = None) -> dict:
+    """mode='bc': written from the Broadcast menu, never becomes the welcome default."""
+    return {"mode": mode, "id": None, "media_type": None, "file_id": None, "caption": "", "rows": [], "pending": None}
 
 
 def draft_from_row(row) -> dict:
@@ -518,7 +653,7 @@ async def put_draft(state: FSMContext, d: dict):
 
 
 def draft_view(d: dict) -> tuple[str, InlineKeyboardMarkup]:
-    title = f"✏️ <b>Editing message #{d['id']}</b>" if d["id"] else "➕ <b>New message</b>"
+    title = f"✏️ <b>Editing message #{d['id']}</b>" if d["id"] else "📣 <b>New broadcast message</b>" if d.get("mode") == "bc" else "➕ <b>New message</b>"
     cap = plain(d["caption"]).strip()
     cap_line = (html.escape(cap[:120]) + ("…" if len(cap) > 120 else "")
                 + f"  <i>({len(cap)} chars)</i>") if cap else "<i>— empty —</i>"
@@ -932,12 +1067,277 @@ async def bld_save(cb: CallbackQuery, state: FSMContext, bot: Bot):
             return
         await update_message(mid, d["media_type"], d["file_id"], d["caption"], buttons_json)
     else:
-        mid = await create_message(d["media_type"], d["file_id"], d["caption"], buttons_json)
+        mid = await create_message(d["media_type"], d["file_id"], d["caption"], buttons_json,
+                                   allow_default=(d.get("mode") != "bc"))
     await state.clear()
     await cb.answer("✅ Saved")
+    if d.get("mode") == "bc":                     # continue straight to "who should get it?"
+        text, markup = await audience_view(mid)
+        await safe_edit(cb.message, "✅ <b>Saved.</b>\n\n" + text, markup)
+        return
     row = await get_message(mid)
     text, markup = msg_view(row)
     await safe_edit(cb.message, "✅ <b>Saved.</b>\n\n" + text, markup)
+
+
+# ---------- broadcast ----------
+# Flow: Broadcast -> existing message OR write a new one -> choose audience
+#       (subscribed / unsubscribed / both) -> confirm -> sent in the background with live progress.
+# Every broadcast gets a button row at the bottom: "Unsubscribe" for subscribed users,
+# "Subscribe again" for unsubscribed ones. Users who blocked the bot are skipped.
+
+BC = {"running": False, "stop": False}
+_bg_tasks: set = set()
+STOP_KB = kb([[("⏹ Stop broadcast", "bc:stop")]])
+
+
+def _snippet(row, n: int = 100) -> str:
+    cap = plain(row["caption"]).replace("\n", " ").strip()
+    return html.escape(cap[:n] + ("…" if len(cap) > n else "")) or "<i>(no caption)</i>"
+
+
+async def bc_menu_view() -> tuple[str, InlineKeyboardMarkup]:
+    c = await audience_counts()
+    text = ("📣 <b>Broadcast</b>\n\n"
+            "Send a message to your users. You choose the audience before anything is sent.\n\n"
+            f"🔔 Subscribed: <b>{c['sub']}</b>\n"
+            f"🔕 Unsubscribed: <b>{c['unsub']}</b>\n"
+            f"🚫 Blocked the bot: <b>{c['blocked']}</b> (skipped automatically)")
+    if BC["running"]:
+        text += "\n\n⏳ <b>A broadcast is running right now.</b>"
+    return text, kb([
+        [("📨 Use existing message", "bc:pick")],
+        [("🆕 Write new message", "bc:new")],
+        [("⬅️ Back", "adm:home")],
+    ])
+
+
+async def audience_view(mid: int) -> Optional[tuple[str, InlineKeyboardMarkup]]:
+    row = await get_message(mid)
+    if not row:
+        return None
+    c = await audience_counts()
+    text = (f"📣 <b>Broadcast message #{mid}</b>\n\n"
+            f"{MEDIA_ICONS.get(row['media_type'], '💬 Text only')} · {buttons_count(row['buttons'])} button(s)\n"
+            f"{_snippet(row)}\n\n"
+            "<b>Who should receive it?</b>\n"
+            f"🔔 Subscribed: <b>{c['sub']}</b>\n"
+            f"🔕 Unsubscribed: <b>{c['unsub']}</b>\n"
+            f"👥🔕 Both: <b>{c['both']}</b>\n"
+            f"🚫 Blocked (skipped): {c['blocked']}\n\n"
+            "A <b>Unsubscribe</b> button is added under the message "
+            "(<b>Subscribe again</b> for users who already unsubscribed).")
+    return text, kb([
+        [(f"🔔 Subscribed ({c['sub']})", f"bc:aud:{mid}:sub")],
+        [(f"🔕 Unsubscribed ({c['unsub']})", f"bc:aud:{mid}:unsub")],
+        [(f"👥🔕 Both ({c['both']})", f"bc:aud:{mid}:both")],
+        [("👁 Preview", f"bc:prev:{mid}")],
+        [("⬅️ Back", "adm:bc")],
+    ])
+
+
+@admin_router.callback_query(F.data == "adm:bc")
+async def adm_bc(cb: CallbackQuery, state: FSMContext):
+    await state.clear()
+    text, markup = await bc_menu_view()
+    await safe_edit(cb.message, text, markup)
+    await cb.answer()
+
+
+@admin_router.callback_query(F.data == "bc:pick")
+async def bc_pick(cb: CallbackQuery, state: FSMContext):
+    await state.clear()
+    rows = await list_messages()
+    text = ("📨 <b>Pick the message to broadcast</b>\n\nTap a message, then choose who gets it."
+            if rows else "📨 You have no saved messages yet. Write a new one instead.")
+    buttons = [[(short_label(r), f"bc:m:{r['id']}")] for r in rows]
+    buttons += [[("🆕 Write new message", "bc:new")], [("⬅️ Back", "adm:bc")]]
+    await safe_edit(cb.message, text, kb(buttons))
+    await cb.answer()
+
+
+@admin_router.callback_query(F.data == "bc:new")
+async def bc_new(cb: CallbackQuery, state: FSMContext):
+    await state.clear()
+    d = new_draft("bc")
+    await put_draft(state, d)
+    await show_builder(cb, state, d)
+    await cb.answer()
+
+
+@admin_router.callback_query(F.data.startswith("bc:m:"))
+async def bc_open(cb: CallbackQuery, state: FSMContext):
+    await state.clear()
+    view = await audience_view(int(cb.data.split(":")[2]))
+    if not view:
+        await cb.answer("Message not found", show_alert=True)
+        return
+    await safe_edit(cb.message, *view)
+    await cb.answer()
+
+
+@admin_router.callback_query(F.data.startswith("bc:prev:"))
+async def bc_preview(cb: CallbackQuery, bot: Bot):
+    await cb.answer()
+    row = await get_message(int(cb.data.split(":")[2]))
+    if not row:
+        await cb.message.answer("Message not found.")
+        return
+    try:
+        await deliver_row(bot, cb.message.chat.id, cb.from_user.first_name, row, footer="unsub")
+    except TelegramAPIError as e:
+        await cb.message.answer(f"⚠️ Telegram rejected it: <code>{html.escape(str(e))}</code>")
+
+
+@admin_router.callback_query(F.data.startswith("bc:aud:"))
+async def bc_confirm(cb: CallbackQuery):
+    _, _, mid, aud = cb.data.split(":")
+    mid = int(mid)
+    row = await get_message(mid)
+    if not row or aud not in AUD_LABEL:
+        await cb.answer("Message not found", show_alert=True)
+        return
+    c = await audience_counts()
+    n = c[aud]
+    if not n:
+        await cb.answer("No users in this audience yet.", show_alert=True)
+        return
+    text = (f"📣 <b>Confirm broadcast</b>\n\n"
+            f"Message <b>#{mid}</b> → {AUD_LABEL[aud]}\n"
+            f"Recipients: <b>{n}</b>\n\n{_snippet(row)}\n\n"
+            "⚠️ This cannot be undone once sent.")
+    await safe_edit(cb.message, text, kb([
+        [(f"✅ Send to {n} user(s)", f"bc:go:{mid}:{aud}")],
+        [("⬅️ Change audience", f"bc:m:{mid}"), ("✖️ Cancel", "adm:bc")],
+    ]))
+    await cb.answer()
+
+
+async def _send_one(bot: Bot, r, row, rows) -> tuple[str, str]:
+    """Send to one recipient. Returns ('sent' | 'blocked' | 'failed', error text)."""
+    footer = "unsub" if r["subscribed"] else "resub"
+    for _ in range(3):
+        try:
+            await send_content(bot, r["user_id"], r["first_name"], media_type=row["media_type"],
+                               file_id=row["file_id"], caption=row["caption"], rows=rows,
+                               footer=footer)
+            return "sent", ""
+        except TelegramRetryAfter as e:                  # Telegram flood control: wait, then retry
+            await asyncio.sleep(e.retry_after + 1)
+        except TelegramForbiddenError:                   # user blocked the bot / deactivated
+            return "blocked", ""
+        except TelegramAPIError as e:
+            return "failed", str(e)
+    return "failed", "flood limit - gave up after 3 retries"
+
+
+def _bc_text(title: str, bid: int, aud: str, total: int, sent: int, failed: int,
+             blocked: int, extra: str = "") -> str:
+    done = sent + failed + blocked
+    n = int(done / total * 10) if total else 10
+    return (f"{title}\n\n📣 Broadcast <b>#{bid}</b> → {AUD_LABEL[aud]}\n"
+            f"{'▓' * n}{'░' * (10 - n)}  {done}/{total}\n\n"
+            f"✅ Delivered: <b>{sent}</b>\n🚫 Blocked the bot: <b>{blocked}</b>\n"
+            f"⚠️ Failed: <b>{failed}</b>{extra}")
+
+
+async def run_broadcast(bot: Bot, chat_id: int, msg_id: int, bid: int, row, aud: str, recipients):
+    rows = load_rows(row["buttons"])
+    total = len(recipients)
+    sent = failed = blocked = 0
+    status, last_err = "done", ""
+
+    async def show(text: str, markup=None):
+        try:
+            await bot.edit_message_text(text, chat_id=chat_id, message_id=msg_id, reply_markup=markup)
+        except TelegramAPIError:
+            pass
+
+    last_ui = time.monotonic()
+    try:
+        for r in recipients:
+            if BC["stop"]:
+                status = "stopped"
+                break
+            result, err = await _send_one(bot, r, row, rows)
+            if result == "sent":
+                sent += 1
+            elif result == "blocked":
+                blocked += 1
+                try:
+                    await set_blocked(r["user_id"], True)
+                except Exception:
+                    logger.exception("could not mark user as blocked")
+            else:
+                failed += 1
+                last_err = err
+                logger.warning("broadcast #%s: send to %s failed: %s", bid, r["user_id"], err)
+            if failed >= 10 and sent == 0:               # e.g. the stored file is no longer valid
+                status = "aborted"
+                break
+            await asyncio.sleep(0.05)                    # ~20 msgs/sec, under Telegram's 30/sec limit
+            if time.monotonic() - last_ui >= 3:
+                last_ui = time.monotonic()
+                await update_broadcast(bid, sent, failed, blocked)
+                await show(_bc_text("📤 <b>Sending…</b>", bid, aud, total, sent, failed, blocked), STOP_KB)
+    except Exception as e:
+        logger.exception("broadcast #%s crashed", bid)
+        status, last_err = "crashed", repr(e)
+    finally:
+        BC["running"] = False
+        BC["stop"] = False
+    try:
+        await update_broadcast(bid, sent, failed, blocked, status)
+    except Exception:
+        logger.exception("could not save broadcast result")
+    titles = {"done": "✅ <b>Broadcast finished</b>", "stopped": "⏹ <b>Broadcast stopped</b>",
+              "aborted": "❌ <b>Broadcast aborted</b>", "crashed": "❌ <b>Broadcast crashed</b>"}
+    extra = f"\n\nLast error: <code>{html.escape(last_err[:200])}</code>" if last_err else ""
+    await show(_bc_text(titles[status], bid, aud, total, sent, failed, blocked, extra),
+               kb([[("📣 Broadcast menu", "adm:bc")], [("📊 Stats", "adm:stats")]]))
+
+
+@admin_router.callback_query(F.data.startswith("bc:go:"))
+async def bc_go(cb: CallbackQuery, bot: Bot):
+    _, _, mid, aud = cb.data.split(":")
+    if aud not in AUD_LABEL:
+        await cb.answer("Unknown audience", show_alert=True)
+        return
+    if BC["running"]:
+        await cb.answer("A broadcast is already running.", show_alert=True)
+        return
+    BC["running"], BC["stop"] = True, False
+    started = False
+    try:
+        row = await get_message(int(mid))
+        if not row:
+            await cb.answer("Message not found", show_alert=True)
+            return
+        recipients = await get_recipients(aud)
+        if not recipients:
+            await cb.answer("No users in this audience.", show_alert=True)
+            return
+        bid = await create_broadcast(int(mid), aud, len(recipients))
+        await cb.answer("🚀 Broadcast started")
+        await safe_edit(cb.message,
+                        _bc_text("📤 <b>Sending…</b>", bid, aud, len(recipients), 0, 0, 0), STOP_KB)
+        task = asyncio.create_task(run_broadcast(bot, cb.message.chat.id, cb.message.message_id,
+                                                 bid, row, aud, recipients))
+        _bg_tasks.add(task)
+        task.add_done_callback(_bg_tasks.discard)
+        started = True
+    finally:
+        if not started:
+            BC["running"] = False
+
+
+@admin_router.callback_query(F.data == "bc:stop")
+async def bc_stop(cb: CallbackQuery):
+    if BC["running"]:
+        BC["stop"] = True
+        await cb.answer("Stopping after the current message…")
+    else:
+        await cb.answer("No broadcast is running.")
 
 
 # ---------- stats ----------
@@ -951,10 +1351,14 @@ async def adm_stats(cb: CallbackQuery):
                count(*) FILTER (WHERE first_seen >= now() - interval '7 days') AS week,
                coalesce(sum(starts), 0) AS starts
         FROM users""")
+    c = await audience_counts()
     text = ("📊 <b>Stats</b>\n\n"
             f"👥 Total users: <b>{r['total']}</b>\n"
             f"🆕 New today: <b>{r['today']}</b>\n"
             f"📅 New in 7 days: <b>{r['week']}</b>\n"
-            f"▶️ Total /start presses: <b>{r['starts']}</b>")
+            f"▶️ Total /start presses: <b>{r['starts']}</b>\n\n"
+            f"🔔 Subscribed: <b>{c['sub']}</b>\n"
+            f"🔕 Unsubscribed: <b>{c['unsub']}</b>\n"
+            f"🚫 Blocked the bot: <b>{c['blocked']}</b>")
     await safe_edit(cb.message, text, kb([[("⬅️ Back", "adm:home")]]))
     await cb.answer()
